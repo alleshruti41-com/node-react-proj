@@ -3,9 +3,11 @@
 # EC2 Deployment Script — React (Frontend) + Node.js (Backend)
 # PM2 + Nginx + SSL (Let's Encrypt)
 # ================================================================
+# FOR: Amazon Linux 2 (uses yum, ec2-user, amazon-linux-extras)
+# ================================================================
 # USAGE:
 #   1. SSH into your EC2 instance
-#   2. Upload your project to EC2 (see guide below)
+#   2. Upload/clone your project to EC2
 #   3. Run: chmod +x deploy.sh && ./deploy.sh
 # ================================================================
 
@@ -16,10 +18,10 @@ set -e  # Exit on any error
 # ========================================
 DOMAIN="yourdomain.com"              # ← Your actual domain (e.g., mysite.com)
 EMAIL="your-email@gmail.com"         # ← Your email for Let's Encrypt
-PROJECT_DIR="/home/ubuntu/react-mywebsitee-main"  # ← Project path on EC2
+PROJECT_DIR="/home/ec2-user/react-mywebsitee-main"  # ← Project path on EC2
 
 echo "============================================"
-echo "🚀 Starting EC2 Deployment"
+echo "🚀 Starting EC2 Deployment (Amazon Linux 2)"
 echo "   Domain: $DOMAIN"
 echo "   Project: $PROJECT_DIR"
 echo "============================================"
@@ -29,8 +31,8 @@ echo "============================================"
 # ========================================
 echo ""
 echo "📦 Step 1: Updating system and installing dependencies..."
-sudo apt update && sudo apt upgrade -y
-sudo apt install -y curl git nginx certbot python3-certbot-nginx
+sudo yum update -y
+sudo yum install -y curl git gcc-c++ make
 
 # ========================================
 # STEP 2: Install Node.js (v20 LTS via NodeSource)
@@ -38,8 +40,8 @@ sudo apt install -y curl git nginx certbot python3-certbot-nginx
 echo ""
 echo "📦 Step 2: Installing Node.js v20..."
 if ! command -v node &> /dev/null; then
-    curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
-    sudo apt install -y nodejs
+    curl -fsSL https://rpm.nodesource.com/setup_20.x | sudo bash -
+    sudo yum install -y nodejs
 fi
 echo "   Node version: $(node -v)"
 echo "   NPM version: $(npm -v)"
@@ -90,39 +92,33 @@ pm2 start ecosystem.config.cjs
 pm2 save
 
 # Setup PM2 startup script (auto-start on system boot)
-sudo env PATH=$PATH:/usr/bin pm2 startup systemd -u ubuntu --hp /home/ubuntu
+sudo env PATH=$PATH:/usr/bin pm2 startup systemd -u ec2-user --hp /home/ec2-user
 pm2 save
 
 echo "   PM2 Status:"
 pm2 list
 
 # ========================================
-# STEP 6: Configure Nginx
+# STEP 6: Install & Configure Nginx
 # ========================================
 echo ""
-echo "🌐 Step 6: Configuring Nginx..."
+echo "🌐 Step 6: Installing & Configuring Nginx..."
+
+# Install Nginx via amazon-linux-extras
+sudo amazon-linux-extras install nginx1 -y
 
 # Create Nginx config for your domain
-sudo tee /etc/nginx/sites-available/$DOMAIN > /dev/null <<NGINX_EOF
-# HTTP → HTTPS Redirect
+sudo tee /etc/nginx/conf.d/$DOMAIN.conf > /dev/null <<NGINX_EOF
+# HTTP Server (will be updated by certbot for HTTPS)
 server {
     listen 80;
     listen [::]:80;
     server_name $DOMAIN www.$DOMAIN;
 
+    # Let's Encrypt challenge
     location /.well-known/acme-challenge/ {
-        root /var/www/html;
+        root /usr/share/nginx/html;
     }
-
-    location / {
-        return 301 https://\$host\$request_uri;
-    }
-}
-
-# Main HTTPS Server (will be updated by certbot)
-server {
-    listen 80;
-    server_name $DOMAIN www.$DOMAIN;
 
     # Security Headers
     add_header X-Frame-Options "SAMEORIGIN" always;
@@ -182,41 +178,61 @@ server {
 }
 NGINX_EOF
 
-# Enable the site
-sudo ln -sf /etc/nginx/sites-available/$DOMAIN /etc/nginx/sites-enabled/
-sudo rm -f /etc/nginx/sites-enabled/default
+# Remove default server block to avoid conflicts
+sudo sed -i '/^[[:space:]]*server {/,/^[[:space:]]*}/d' /etc/nginx/nginx.conf 2>/dev/null || true
 
-# Test and restart Nginx
+# Test and start Nginx
 sudo nginx -t
-sudo systemctl restart nginx
+sudo systemctl start nginx
 sudo systemctl enable nginx
 
 echo "   ✅ Nginx configured and running"
 
 # ========================================
-# STEP 7: SSL Certificate (Let's Encrypt)
+# STEP 7: Install Certbot & Get SSL Certificate
 # ========================================
 echo ""
-echo "🔒 Step 7: Obtaining SSL Certificate..."
+echo "🔒 Step 7: Installing Certbot & obtaining SSL Certificate..."
 echo "   Make sure your domain DNS A record points to this EC2 IP!"
 echo ""
 
-sudo certbot --nginx -d $DOMAIN -d www.$DOMAIN --non-interactive --agree-tos --email $EMAIL --redirect
+# Install EPEL repo (needed for certbot on Amazon Linux 2)
+sudo amazon-linux-extras install epel -y
+
+# Install certbot and nginx plugin
+sudo yum install -y certbot python2-certbot-nginx
+
+# Obtain SSL certificate
+sudo certbot --nginx -d $DOMAIN -d www.$DOMAIN \
+    --non-interactive --agree-tos --email $EMAIL --redirect
 
 echo "   ✅ SSL Certificate installed"
 
-# Setup auto-renewal
-sudo systemctl enable certbot.timer
-sudo systemctl start certbot.timer
+# Setup auto-renewal via cron (Amazon Linux 2 uses crond, not certbot.timer)
+echo "0 0,12 * * * root certbot renew --quiet --no-self-upgrade" | sudo tee /etc/cron.d/certbot-renew > /dev/null
+
+echo "   ✅ SSL auto-renewal configured (runs twice daily)"
 
 # ========================================
-# STEP 8: Configure Firewall (UFW)
+# STEP 8: Open Firewall Ports (iptables)
 # ========================================
 echo ""
-echo "🔥 Step 8: Configuring firewall..."
-sudo ufw allow OpenSSH
-sudo ufw allow 'Nginx Full'
-sudo ufw --force enable
+echo "🔥 Step 8: Configuring firewall (iptables)..."
+
+# Amazon Linux 2 uses iptables (not UFW)
+# Allow HTTP & HTTPS (SSH is already open by default)
+sudo iptables -A INPUT -p tcp --dport 80 -j ACCEPT 2>/dev/null || true
+sudo iptables -A INPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null || true
+
+# Save iptables rules to persist across reboots
+sudo service iptables save 2>/dev/null || true
+
+echo "   ✅ Firewall configured"
+echo ""
+echo "   ⚠️  IMPORTANT: Also ensure your EC2 Security Group allows:"
+echo "      - Port 22  (SSH)"
+echo "      - Port 80  (HTTP)"
+echo "      - Port 443 (HTTPS)"
 
 echo ""
 echo "============================================"
@@ -237,10 +253,10 @@ echo "  pm2 restart all       — Restart all apps"
 echo "  pm2 monit             — Real-time monitoring"
 echo ""
 echo "Useful Nginx Commands:"
-echo "  sudo nginx -t                  — Test config"
-echo "  sudo systemctl restart nginx   — Restart Nginx"
-echo "  sudo tail -f /var/log/nginx/error.log — View errors"
+echo "  sudo nginx -t                          — Test config"
+echo "  sudo systemctl restart nginx           — Restart Nginx"
+echo "  sudo tail -f /var/log/nginx/error.log  — View errors"
 echo ""
-echo "SSL Renewal (auto via certbot timer):"
+echo "SSL Renewal:"
 echo "  sudo certbot renew --dry-run   — Test renewal"
 echo "============================================"
